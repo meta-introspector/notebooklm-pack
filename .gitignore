@@ -1,0 +1,6 @@
+source_*.txt
+output/
+result
+_tmp/
+*.log
+manifest.json
