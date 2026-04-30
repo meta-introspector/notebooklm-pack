@@ -6,6 +6,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -61,10 +62,18 @@ def resolve_notebooklm_cli(explicit_path: str | None = None) -> str:
         path = Path(env_path).expanduser().resolve()
         if path.is_file() and os.access(path, os.X_OK):
             return str(path)
-    on_path = shutil.which("notebooklm")
-    if on_path:
-        return on_path
-    raise RuntimeError("notebooklm CLI not found; pass --notebooklm-cli or set NOTEBOOKLM_CLI")
+    for candidate in ("nlm", "notebooklm"):
+        on_path = shutil.which(candidate)
+        if on_path:
+            return on_path
+    raise RuntimeError(
+        "NotebookLM CLI not found; install 'nlm' (from notebooklm-mcp-cli) or provide "
+        "--notebooklm-cli /path/to/executable"
+    )
+
+
+def detect_cli_flavor(notebooklm_bin: str) -> str:
+    return "nlm" if Path(notebooklm_bin).name == "nlm" else "legacy"
 
 
 def load_manifest(path: Path) -> dict[str, Any]:
@@ -148,6 +157,10 @@ def run_json_command(cmd: list[str]) -> dict[str, Any]:
     return json.loads(result.stdout)
 
 
+def run_command(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, text=True, capture_output=True, check=True)
+
+
 def require_nested_id(payload: dict[str, Any], key: str) -> tuple[str, dict[str, Any]]:
     nested = payload.get(key)
     if not isinstance(nested, dict):
@@ -156,6 +169,45 @@ def require_nested_id(payload: dict[str, Any], key: str) -> tuple[str, dict[str,
     if not isinstance(nested_id, str) or not nested_id:
         raise ValueError(f"expected '{key}.id' in notebooklm JSON response")
     return nested_id, nested
+
+
+def extract_required_match(pattern: str, text: str, *, field: str) -> str:
+    match = re.search(pattern, text, re.MULTILINE)
+    if not match:
+        raise ValueError(f"could not parse {field} from CLI output: {text!r}")
+    return match.group(1).strip()
+
+
+def create_notebook_with_nlm(notebooklm_bin: str, notebook_title: str | None) -> tuple[str, str | None]:
+    requested_title = notebook_title or "NotebookLM Pack Import"
+    result = run_command([notebooklm_bin, "create", "notebook", requested_title])
+    notebook_id = extract_required_match(r"^\s*ID:\s*(\S+)\s*$", result.stdout, field="notebook id")
+    return notebook_id, requested_title
+
+
+def add_source_with_nlm(
+    notebooklm_bin: str,
+    *,
+    notebook_id: str,
+    source_path: str,
+    wait_timeout: int,
+) -> dict[str, Any]:
+    result = run_command(
+        [
+            notebooklm_bin,
+            "source",
+            "add",
+            notebook_id,
+            "--file",
+            source_path,
+            "--wait",
+            "--wait-timeout",
+            str(wait_timeout),
+        ]
+    )
+    source_id = extract_required_match(r"^\s*Source ID:\s*(\S+)\s*$", result.stdout, field="source id")
+    source_title = extract_required_match(r"Added source:\s*(.+?)(?:\s+\(ready\))?\s*$", result.stdout, field="source title")
+    return {"source_id": source_id, "source_record": {"title": source_title}}
 
 
 def execute_manifest_ingest(
@@ -167,15 +219,19 @@ def execute_manifest_ingest(
     notebooklm_cli: str | None = None,
 ) -> dict[str, Any]:
     notebooklm_bin = resolve_notebooklm_cli(notebooklm_cli)
+    cli_flavor = detect_cli_flavor(notebooklm_bin)
 
     notebook_id = notebook_context.notebook_id
     notebook_title = notebook_context.notebook_title
     if notebook_id is None:
-        created = run_json_command(
-            [notebooklm_bin, "create", notebook_title or "NotebookLM Pack Import", "--json"]
-        )
-        notebook_id, notebook_record = require_nested_id(created, "notebook")
-        notebook_title = notebook_record.get("title", notebook_title)
+        if cli_flavor == "legacy":
+            created = run_json_command(
+                [notebooklm_bin, "create", notebook_title or "NotebookLM Pack Import", "--json"]
+            )
+            notebook_id, notebook_record = require_nested_id(created, "notebook")
+            notebook_title = notebook_record.get("title", notebook_title)
+        else:
+            notebook_id, notebook_title = create_notebook_with_nlm(notebooklm_bin, notebook_title)
 
     if upload_concurrency < 1:
         raise ValueError("upload_concurrency must be at least 1")
@@ -183,18 +239,28 @@ def execute_manifest_ingest(
     packed_sources = normalized["packed_sources"]
 
     def add_source(source: dict[str, Any]) -> dict[str, Any]:
-        added = run_json_command(
-            [
+        if cli_flavor == "legacy":
+            added = run_json_command(
+                [
+                    notebooklm_bin,
+                    "source",
+                    "add",
+                    source["source_path"],
+                    "--notebook",
+                    notebook_id,
+                    "--json",
+                ]
+            )
+            source_id, source_record = require_nested_id(added, "source")
+        else:
+            parsed = add_source_with_nlm(
                 notebooklm_bin,
-                "source",
-                "add",
-                source["source_path"],
-                "--notebook",
-                notebook_id,
-                "--json",
-            ]
-        )
-        source_id, source_record = require_nested_id(added, "source")
+                notebook_id=notebook_id,
+                source_path=source["source_path"],
+                wait_timeout=wait_timeout,
+            )
+            source_id = parsed["source_id"]
+            source_record = parsed["source_record"]
         return {
             "source": source,
             "source_id": source_id,
@@ -202,6 +268,8 @@ def execute_manifest_ingest(
         }
 
     def wait_for_added_source(added_record: dict[str, Any]) -> None:
+        if cli_flavor != "legacy":
+            return
         subprocess.run(
             [
                 notebooklm_bin,
@@ -220,13 +288,15 @@ def execute_manifest_ingest(
 
     if upload_concurrency == 1:
         added_records = [add_source(source) for source in packed_sources]
-        for added_record in added_records:
-            wait_for_added_source(added_record)
+        if cli_flavor == "legacy":
+            for added_record in added_records:
+                wait_for_added_source(added_record)
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=upload_concurrency) as executor:
             added_records = list(executor.map(add_source, packed_sources))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=upload_concurrency) as executor:
-            list(executor.map(wait_for_added_source, added_records))
+        if cli_flavor == "legacy":
+            with concurrent.futures.ThreadPoolExecutor(max_workers=upload_concurrency) as executor:
+                list(executor.map(wait_for_added_source, added_records))
 
     links: list[dict[str, Any]] = []
     for added_record in added_records:
@@ -249,11 +319,27 @@ def execute_manifest_ingest(
     return {
         "notebook": {"notebook_id": notebook_id, "notebook_title": notebook_title},
         "notebooklm_cli": notebooklm_bin,
+        "cli_flavor": cli_flavor,
         "upload_concurrency": upload_concurrency,
         "links": links,
-        "sources_state": run_json_command([notebooklm_bin, "source", "list", "--notebook", notebook_id, "--json"]),
-        "artifacts_state": run_json_command([notebooklm_bin, "artifact", "list", "--notebook", notebook_id, "--json"]),
-        "status_state": run_json_command([notebooklm_bin, "status", "--json"]),
+        "sources_state": (
+            run_json_command([notebooklm_bin, "source", "list", "--notebook", notebook_id, "--json"])
+            if cli_flavor == "legacy"
+            else run_json_command([notebooklm_bin, "list", "sources", notebook_id, "--json"])
+        ),
+        "artifacts_state": (
+            run_json_command([notebooklm_bin, "artifact", "list", "--notebook", notebook_id, "--json"])
+            if cli_flavor == "legacy"
+            else run_json_command([notebooklm_bin, "status", "artifacts", notebook_id, "--json"])
+        ),
+        "status_state": (
+            run_json_command([notebooklm_bin, "status", "--json"])
+            if cli_flavor == "legacy"
+            else {
+                "cli_flavor": cli_flavor,
+                "note": "notebooklm-mcp-cli does not expose a general 'status --json' command",
+            }
+        ),
     }
 
 
